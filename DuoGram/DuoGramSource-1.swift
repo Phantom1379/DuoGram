@@ -298,8 +298,8 @@ actor MediaCrawlerEngine {
                         guard let self = self else { return (pageURL, "", [], []) }
                         do {
                             let (html, finalURL) = try await self.fetchHTML(from: pageURL, uncensored: uncensoredMode)
-                            let title = self.extractTitle(from: html) ?? finalURL.host ?? source.displayName
-                            let media = self.extractMediaItems(
+                            let title = await self.extractTitle(from: html) ?? finalURL.host ?? source.displayName
+                            let media = await self.extractMediaItems(
                                 from: html,
                                 baseURL: finalURL,
                                 sourceSiteID: source.id,
@@ -307,7 +307,7 @@ actor MediaCrawlerEngine {
                                 pageTitle: title,
                                 uncensored: uncensoredMode
                             )
-                            let links = self.extractSubsequentLinks(
+                            let links = await self.extractSubsequentLinks(
                                 from: html,
                                 baseURL: finalURL,
                                 seedHost: seedHost,
