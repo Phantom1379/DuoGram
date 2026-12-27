@@ -186,23 +186,29 @@ struct AnimatedGIFView: UIViewRepresentable {
         return imageView
     }
 
-    func updateUIView(_ uiView: UIImageView, context: Context) {}
+    func updateUIView(_ uiView: UIImageView, context: Context) {
+        if uiView.accessibilityIdentifier != url.absoluteString {
+            loadGIF(into: uiView)
+        }
+    }
 
     private func loadGIF(into imageView: UIImageView) {
-        Task {
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                guard let animated = Self.decodeAnimatedGIF(from: data) else { return }
-                await MainActor.run {
+        let targetURL = url
+        imageView.accessibilityIdentifier = targetURL.absoluteString
+        Task.detached(priority: .userInitiated) {
+            guard let (data, _) = try? await URLSession.shared.data(from: targetURL),
+                  let animated = Self.decodeAnimatedGIF(data: data) else {
+                return
+            }
+            await MainActor.run {
+                if imageView.accessibilityIdentifier == targetURL.absoluteString {
                     imageView.image = animated
                 }
-            } catch {
-                // Silent fail; placeholder background remains visible.
             }
         }
     }
 
-    private static func decodeAnimatedGIF(from data: Data) -> UIImage? {
+    private static func decodeAnimatedGIF(data: Data) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let count = CGImageSourceGetCount(source)
         guard count > 0 else { return nil }
@@ -210,24 +216,25 @@ struct AnimatedGIFView: UIViewRepresentable {
         var frames: [UIImage] = []
         var totalDuration: Double = 0
 
-        for i in 0..<min(count, 120) {
+        for i in 0..<count {
             if let cgImage = CGImageSourceCreateImageAtIndex(source, i, nil) {
                 frames.append(UIImage(cgImage: cgImage))
-                let delay = frameDuration(from: source, at: i)
-                totalDuration += delay
+                totalDuration += frameDuration(at: i, source: source)
             }
         }
-        return UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.2))
+
+        if totalDuration <= 0 { totalDuration = Double(frames.count) * 0.1 }
+        return UIImage.animatedImage(with: frames, duration: totalDuration)
     }
 
-    private static func frameDuration(from source: CGImageSource, at index: Int) -> Double {
+    private static func frameDuration(at index: Int, source: CGImageSource) -> Double {
         guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
               let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] else {
             return 0.1
         }
         let unclamped = gifProps[kCGImagePropertyGIFUnclampedDelayTime] as? Double
         let clamped = gifProps[kCGImagePropertyGIFDelayTime] as? Double
-        let duration = unclamped ?? clamped ?? 0.1
-        return duration < 0.02 ? 0.1 : duration
+        let delay = unclamped ?? clamped ?? 0.1
+        return delay < 0.02 ? 0.1 : delay
     }
 }
