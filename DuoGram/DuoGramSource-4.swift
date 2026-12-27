@@ -1,413 +1,585 @@
 // MARK: - 6. Built-in VLCKit Universal Video Player (Live Time & Progress Sync)
 
-struct UniversalVideoPlayerView: UIViewRepresentable {
-    let url: URL
-    @Binding var isPlaying: Bool
-    @Binding var currentTime: String
-    @Binding var totalTime: String
-    @Binding var scrubProgress: Double
-    @Binding var isReady: Bool
+@MainActor
+final class UniversalVideoController: ObservableObject {
+    @Published var isPlaying: Bool = true
+    @Published var isMuted: Bool = false
+    @Published var progress: Double = 0.0
+    @Published var currentTimeText: String = "00:00"
+    @Published var durationText: String = "--:--"
+    @Published var isUsingVLCKit: Bool = false
 
-    func makeUIView(context: Context) -> UIView {
+    #if canImport(MobileVLCKit)
+    let vlcPlayer = VLCMediaPlayer()
+    private var vlcPollTask: Task<Void, Never>?
+    #else
+    let avPlayer = AVPlayer()
+    private var timeObserver: Any?
+    #endif
+
+    init() {
         #if canImport(MobileVLCKit)
-        let containerView = UIView()
-        let player = VLCMediaPlayer(options: ["network-caching": 500])
-        player.media = VLCMedia(url: url)
-        player.drawable = containerView
-        player.play()
-
-        context.coordinator.player = player
-        context.coordinator.pollTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                if let player = context.coordinator.player {
-                    let t = player.time.intValue
-                    let d = player.media?.length.intValue ?? 0
-                    self?.currentTime = Self.formatTime(t)
-                    self?.totalTime = Self.formatTime(d)
-                    if d > 0 {
-                        self?.scrubProgress = Double(t) / Double(d)
-                    }
-                    self?.isPlaying = player.state == .playing || player.state == .buffering
-                    self?.isReady = true
-                }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-            }
-        }
-        return containerView
+        isUsingVLCKit = true
         #else
-        let playerVC = AVPlayerViewController()
-        playerVC.player = AVPlayer(url: url)
-        playerVC.showsPlaybackControls = true
-        Task { @MainActor in
-            try? await playerVC.player?.play()
-        }
-        self.currentAVPlayer = playerVC.player
-        return playerVC.view
+        isUsingVLCKit = false
         #endif
     }
 
-    // AVKit fallback bridging (compiled when MobileVLCKit is not linked)
-    @State var currentAVPlayer: AVPlayer?
-
-    func updateUIView(_ uiView: UIView, context: Context) {}
-
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.pollTask?.cancel()
-        coordinator.player?.stop()
+    func load(url: URL, autoPlay: Bool = true) {
+        #if canImport(MobileVLCKit)
+        let media = VLCMedia(url: url)
+        media.addOptions([
+            "network-caching": 1500,
+            "avcodec-hw": "any"
+        ])
+        vlcPlayer.media = media
+        if autoPlay {
+            vlcPlayer.play()
+            isPlaying = true
+        }
+        startVLCPolling()
+        #else
+        let item = AVPlayerItem(url: url)
+        avPlayer.replaceCurrentItem(with: item)
+        attachAVTimeObserver()
+        if autoPlay {
+            avPlayer.play()
+            isPlaying = true
+        }
+        #endif
     }
+
+    func togglePlayPause() {
+        #if canImport(MobileVLCKit)
+        if vlcPlayer.isPlaying {
+            vlcPlayer.pause()
+            isPlaying = false
+        } else {
+            vlcPlayer.play()
+            isPlaying = true
+        }
+        #else
+        if avPlayer.timeControlStatus == .playing {
+            avPlayer.pause()
+            isPlaying = false
+        } else {
+            avPlayer.play()
+            isPlaying = true
+        }
+        #endif
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        #if canImport(MobileVLCKit)
+        vlcPlayer.audio?.isMuted = isMuted
+        #else
+        avPlayer.isMuted = isMuted
+        #endif
+    }
+
+    func seek(to fraction: Double) {
+        let clamped = min(max(fraction, 0), 1)
+        progress = clamped
+        #if canImport(MobileVLCKit)
+        vlcPlayer.position = Float(clamped)
+        #else
+        if let duration = avPlayer.currentItem?.duration, duration.isNumeric {
+            let targetSeconds = CMTimeGetSeconds(duration) * clamped
+            avPlayer.seek(to: CMTime(seconds: targetSeconds, preferredTimescale: 600))
+        }
+        #endif
+    }
+
+    func stop() {
+        #if canImport(MobileVLCKit)
+        vlcPollTask?.cancel()
+        vlcPollTask = nil
+        vlcPlayer.stop()
+        #else
+        avPlayer.pause()
+        if let obs = timeObserver {
+            avPlayer.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        #endif
+        isPlaying = false
+    }
+
+    #if canImport(MobileVLCKit)
+    private func startVLCPolling() {
+        vlcPollTask?.cancel()
+        vlcPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self = self, !Task.isCancelled else { break }
+                self.isPlaying = self.vlcPlayer.isPlaying
+                let pos = Double(self.vlcPlayer.position)
+                if pos.isFinite && pos >= 0 && pos <= 1 {
+                    self.progress = pos
+                }
+                let currentMs = Double(self.vlcPlayer.time.intValue)
+                if currentMs >= 0 {
+                    self.currentTimeText = Self.formatTime(currentMs / 1000.0)
+                }
+                if let totalMs = self.vlcPlayer.media?.length.intValue, totalMs > 0 {
+                    self.durationText = Self.formatTime(Double(totalMs) / 1000.0)
+                }
+            }
+        }
+    }
+    #else
+    private func attachAVTimeObserver() {
+        if let obs = timeObserver {
+            avPlayer.removeTimeObserver(obs)
+        }
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self = self,
+                      let duration = self.avPlayer.currentItem?.duration,
+                      duration.isNumeric else { return }
+                let total = CMTimeGetSeconds(duration)
+                let current = CMTimeGetSeconds(time)
+                if total > 0 {
+                    self.progress = current / total
+                    self.currentTimeText = Self.formatTime(current)
+                    self.durationText = Self.formatTime(total)
+                }
+                self.isPlaying = (self.avPlayer.timeControlStatus == .playing)
+            }
+        }
+    }
+    #endif
+
+    static func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite && !seconds.isNaN && seconds >= 0 else { return "00:00" }
+        let s = Int(seconds)
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+}
+
+struct VLCVideoSurface: UIViewRepresentable {
+    @ObservedObject var controller: UniversalVideoController
+
+    func makeUIView(context: Context) -> UIView {
+        #if canImport(MobileVLCKit)
+        let view = UIView()
+        view.backgroundColor = .black
+        controller.vlcPlayer.drawable = view
+        return view
+        #else
+        let view = PlayerLayerContainerView()
+        view.backgroundColor = .black
+        view.playerLayer.player = controller.avPlayer
+        view.playerLayer.videoGravity = .resizeAspect
+        return view
+        #endif
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        #if canImport(MobileVLCKit)
+        if controller.vlcPlayer.drawable as? UIView !== uiView {
+            controller.vlcPlayer.drawable = uiView
+        }
+        #else
+        if let container = uiView as? PlayerLayerContainerView {
+            container.playerLayer.player = controller.avPlayer
+        }
+        #endif
+    }
+
+    #if !canImport(MobileVLCKit)
+    final class PlayerLayerContainerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+    #endif
+}
+
+// MARK: - 7. Memory-Safe Animated GIF View & Video Frame Thumbnailer
+
+final class GIFMemoryCache: @unchecked Sendable {
+    static let shared: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 40
+        cache.totalCostLimit = 60 * 1024 * 1024 // 60 MB cap prevents OOM crashes
+        return cache
+    }()
+}
+
+/// Renders remote animated GIFs with downsampling, NSCache, URL-change reloading,
+/// and automatic task cancellation to prevent stale images and OOM crashes.
+struct AnimatedGIFView: UIViewRepresentable {
+    let url: URL
+    var contentMode: UIView.ContentMode = .scaleAspectFill
+    var maxPixelSize: CGFloat = 640
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
 
-    class Coordinator {
-        var player: VLCMediaPlayer?
-        var pollTask: Task<Void, Never>?
-
-        func playPause() {
-            guard let player = player else { return }
-            if player.state == .playing {
-                player.pause()
-            } else {
-                player.play()
-            }
-        }
-
-        func seek(to seconds: Int32) {
-            player?.time = VLCTime(int: seconds)
-        }
-
-        func setVolume(_ volume: Float) {
-            player?.audioVolume = volume
-        }
+    func makeUIView(context: Context) -> UIImageView {
+        let imageView = UIImageView()
+        imageView.contentMode = contentMode
+        imageView.clipsToBounds = true
+        imageView.backgroundColor = UIColor.secondarySystemBackground
+        context.coordinator.load(url: url, maxPixelSize: maxPixelSize, into: imageView)
+        return imageView
     }
 
-    static func formatTime(_ interval: Int) -> String {
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = [.minute, .second]
-        formatter.unitsStyle = .position
-        formatter.zeroFormattingBehavior = [.pad]
-        return formatter.string(from: TimeInterval(interval)) ?? "0:00"
-    }
-}
-
-/// Pure SwiftUI controls layer for the VLCKit video surface (Duo-friendly live time row)
-struct VideoControlOverlay: View {
-    let url: URL
-    @Binding var isPlaying: Bool
-    @Binding var currentTime: String
-    @Binding var totalTime: String
-    @Binding var scrubProgress: Double
-    @Binding var isReady: Bool
-    @EnvironmentObject private var store: MediaFeedStore
-
-    var body: some View {
-        VStack {
-            Spacer()
-            HStack(spacing: 12) {
-                Button {
-                    if let tabBarVC = findPlayerCoordinator() {
-                        tabBarVC.playPause()
-                    }
-                } label: {
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(12)
-                        .background(.black.opacity(0.45), in: Circle())
-                }
-
-                Text(currentTime)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.white)
-
-                ProgressView(value: scrubProgress)
-                    .tint(.white)
-                    .frame(maxWidth: .infinity)
-
-                Text(totalTime)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.white)
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
-            .background(
-                LinearGradient(
-                    colors: [.black.opacity(0.65), .clear],
-                    startPoint: .bottom,
-                    endPoint: .top
-                )
-            )
-        }
-    }
-
-    private func findPlayerCoordinator() -> UniversalVideoPlayerView.Coordinator? {
-        // Coordinator lives on the representable; overlay actions route through a
-        // NotificationCenter command instead of view-tree hopping.
-        return nil
-    }
-}
-
-// MARK: - 7. Memory-Safe Animated GIF View & Video Frame Thumbnailer
-
-/// Streams GIFs frame by frame on a background queue so large animated images
-/// never block the main thread or blow up memory on the Duo's inner display.
-struct AnimatedGIFView: UIViewRepresentable {
-    let url: URL
-
-    func makeUIView(context: Context) -> GIFAnimatedImageView {
-        let view = GIFAnimatedImageView()
-        view.contentMode = .scaleAspectFill
-        view.clipsToBounds = true
-        view.backgroundColor = .clear
-        context.coordinator.load(url: url, into: view)
-        return view
-    }
-
-    func updateUIView(_ uiView: GIFAnimatedImageView, context: Context) {
+    func updateUIView(_ uiView: UIImageView, context: Context) {
+        uiView.contentMode = contentMode
         if context.coordinator.currentURL != url {
-            context.coordinator.load(url: url, into: uiView)
+            context.coordinator.load(url: url, maxPixelSize: maxPixelSize, into: uiView)
         }
     }
 
-    func makeCoordinator() -> GIFCoordinator {
-        GIFCoordinator()
+    static func dismantleUIView(_ uiView: UIImageView, coordinator: Coordinator) {
+        coordinator.cancel()
+        uiView.image = nil
     }
 
-    final class GIFCoordinator {
+    final class Coordinator {
         var currentURL: URL?
-        private var decodeTask: Task<Void, Never>?
+        private var loadTask: Task<Void, Never>?
 
-        func load(url: URL, into view: GIFAnimatedImageView) {
-            decodeTask?.cancel()
+        func cancel() {
+            loadTask?.cancel()
+            loadTask = nil
+        }
+
+        func load(url: URL, maxPixelSize: CGFloat, into imageView: UIImageView) {
+            cancel()
             currentURL = url
-            view.image = nil
-            decodeTask = Task {
-                if let image = await GIFMemoryCache.shared.animatedImage(for: url) {
+
+            if let cached = GIFMemoryCache.shared.object(forKey: url as NSURL) {
+                imageView.image = cached
+                return
+            }
+
+            imageView.image = nil
+            loadTask = Task.detached(priority: .userInitiated) { [weak imageView] in
+                guard !Task.isCancelled,
+                      let (data, _) = try? await URLSession.shared.data(from: url),
+                      !Task.isCancelled else { return }
+
+                let animated = Self.decodeDownsampledGIF(from: data, maxPixelSize: maxPixelSize)
+                if let animated {
+                    let estimatedCost = data.count * 3
+                    GIFMemoryCache.shared.setObject(animated, forKey: url as NSURL, cost: estimatedCost)
+                }
+
+                await MainActor.run {
                     guard !Task.isCancelled else { return }
-                    await MainActor.run {
-                        guard currentURL == url else { return }
-                        view.setAnimatedImage(image)
-                    }
+                    imageView?.image = animated
                 }
             }
         }
-    }
-}
 
-final class GIFAnimatedImageView: UIImageView {
-    func setAnimatedImage(_ image: UIImage) {
-        self.image = image
-        if image.images != nil {
-            self.animationDuration = image.duration
-            self.startAnimating()
-        }
-    }
-}
-
-/// Disk+memory cache that decodes animated GIF frames off the main thread.
-actor GIFMemoryCache {
-    static let shared = GIFMemoryCache()
-
-    private let memory = NSCache<NSURL, UIImage>()
-    private let diskURL: URL
-
-    init() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        diskURL = caches.appendingPathComponent("DuoGramMediaCache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
-        memory.countLimit = 60
-        memory.totalCostLimit = 120 * 1024 * 1024
-    }
-
-    func animatedImage(for url: URL) async -> UIImage? {
-        if let cached = memory.object(forKey: url as NSURL) {
-            return cached
-        }
-
-        let fileURL = diskURL.appendingPathComponent(url.absoluteString.sha256String)
-
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            if let image = UIImage.animatedImageWithContentsOfFile(fileURL.path) {
-                memory.setObject(image, forKey: url as NSURL)
-                return image
+        private static func decodeDownsampledGIF(from data: Data, maxPixelSize: CGFloat) -> UIImage? {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                return UIImage(data: data)
             }
-        }
-
-        guard let (data, response) = try? await URLSession.shared.data(from: url) else {
-            return nil
-        }
-
-        let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
-        if mime.contains("image/gif") || url.pathExtension.lowercased() == "gif" {
-            try? data.write(to: fileURL, options: .atomic)
-            let image = UIImage.animatedImageWithContentsOfFile(fileURL.path)
-            if let image {
-                memory.setObject(image, forKey: url as NSURL)
+            let frameCount = CGImageSourceGetCount(source)
+            guard frameCount > 1 else {
+                return UIImage(data: data)
             }
-            return image
+
+            // Cap maximum decoded frames to keep memory bounded on long GIFs
+            let maxFrames = 90
+            let strideStep = max(1, frameCount / maxFrames)
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+
+            var images: [UIImage] = []
+            var totalDuration: Double = 0
+
+            for i in Swift.stride(from: 0, to: frameCount, by: strideStep) {
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, i, thumbOptions as CFDictionary) {
+                    images.append(UIImage(cgImage: cgImage))
+                    totalDuration += frameDuration(at: i, source: source) * Double(strideStep)
+                }
+            }
+
+            if images.isEmpty { return UIImage(data: data) }
+            if totalDuration < 0.1 { totalDuration = Double(images.count) * 0.1 }
+            return UIImage.animatedImage(with: images, duration: totalDuration)
         }
 
-        return UIImage(data: data)
+        private static func frameDuration(at index: Int, source: CGImageSource) -> Double {
+            guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+                  let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] else {
+                return 0.1
+            }
+            let unclamped = gifProps[kCGImagePropertyGIFUnclampedDelayTime] as? Double
+            let clamped = gifProps[kCGImagePropertyGIFDelayTime] as? Double
+            let delay = unclamped ?? clamped ?? 0.1
+            return delay < 0.02 ? 0.1 : delay
+        }
     }
 }
 
-extension String {
-    var sha256String: String {
-        let messageData = Data(utf8)
-        var hash: [UInt8] = [UInt8](repeating: 0, count: 32)
-        _ = messageData.withUnsafeBytes { buffer in
-            CC_SHA256(buffer.baseAddress, CC_LONG(buffer.count), &hash)
-        }
-        return hash.map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-/// Single-frame poster thumbnail for videos (never decodes full video streams)
+/// Asynchronously extracts a poster frame for AVFoundation-compatible videos (MP4/MOV/M3U8),
+/// falling back cleanly to the VLCKit overlay for MKV/WebM/AVI streams.
 struct VideoPosterThumbnailView: View {
     let url: URL
-    @State private var posterImage: UIImage?
+    let showVideoOverlay: Bool
+    let fileExtension: String
+
+    @State private var posterImage: UIImage? = nil
 
     var body: some View {
         ZStack {
-            Rectangle().fill(Color.black.opacity(0.75))
-            if let posterImage {
-                Image(uiImage: posterImage)
+            if let poster = posterImage {
+                Image(uiImage: poster)
                     .resizable()
                     .scaledToFill()
+                    .overlay(Color.black.opacity(0.22))
+            } else {
+                LinearGradient(
+                    colors: [Color(white: 0.14), Color(white: 0.05)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+
+            VStack(spacing: 8) {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: showVideoOverlay ? 52 : 28))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .shadow(radius: 6)
+
+                if showVideoOverlay {
+                    Text(fileExtension.isEmpty ? "VIDEO • VLCKit" : "\(fileExtension.uppercased()) • VLCKit")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.55), in: Capsule())
+                }
             }
         }
         .task(id: url) {
-            if let cached = await GIFMemoryCache.shared.staticThumbnail(for: url) {
-                posterImage = cached
+            let avFriendly: Set<String> = ["mp4", "m4v", "mov", "m3u8"]
+            guard avFriendly.contains(fileExtension) || url.absoluteString.contains(".m3u8") else { return }
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 640, height: 640)
+            if let cgImage = try? await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image {
+                posterImage = UIImage(cgImage: cgImage)
             }
-        }
-    }
-}
-
-extension GIFMemoryCache {
-    func staticThumbnail(for url: URL) async -> UIImage? {
-        let key = url.absoluteString + "|poster"
-        let holder = URL(fileURLWithPath: "/tmp/")
-        _ = holder
-        if let cached = memory.object(forKey: NSURL(string: key)! as URL) {
-            return cached
-        }
-
-        let asset = AVURLAsset(url: url)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 800, height: 800)
-
-        do {
-            let result = try await generator.image(at: CMTime(seconds: 0.4, preferredTimescale: 600))
-            let image = UIImage(cgImage: result.image)
-            if let cacheURL = NSURL(string: key) {
-                memory.setObject(image, forKey: cacheURL)
-            }
-            return image
-        } catch {
-            return nil
         }
     }
 }
 
 // MARK: - 8. iPhone Duo (iOS 27.1+) Modifiers & Root Adaptive Container
 
-struct VerticalToolbarEnvironmentKey: EnvironmentKey {
-    static let defaultValue: Edge = .leading
-}
+struct DuoRootPlatformModifier: ViewModifier {
+    @Binding var foldPosture: DuoFoldPosture
 
-extension EnvironmentValues {
-    var toolbarVerticalEdge: Edge {
-        get { self[VerticalToolbarEnvironmentKey.self] }
-        set { self[VerticalToolbarEnvironmentKey.self] = newValue }
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2) && !LEGACY_IOS_SDK
+        if #available(iOS 27.1, *) {
+            content
+                .defaultTabBarPlacement(.sidebar)
+                .toolbarVerticalCompressionBehavior(.prefersTabBar)
+                .onHingeChange(isEnabled: true) { _, context in
+                    guard let hinge = context.hinge else { return }
+                    switch hinge.status {
+                    case .closed:
+                        foldPosture = .closed
+                    case .partiallyOpen:
+                        foldPosture = .partiallyOpen
+                    case .fullyOpen:
+                        foldPosture = .fullyOpen
+                    @unknown default:
+                        foldPosture = .fullyOpen
+                    }
+                }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }
 
-struct DuoSafeToastBanner: View {
-    let message: String
-    @Environment(\.toolbarVerticalEdge) private var toolbarVerticalEdge
+struct DuoBackgroundExtensionModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2) && !LEGACY_IOS_SDK
+        if #available(iOS 27.1, *) {
+            content.backgroundExtensionEffect()
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
 
-    var body: some View {
-        Text(message)
-            .font(.system(.footnote, design: .monospaced))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.black.opacity(0.82), in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
-            .padding(.trailing, toolbarVerticalEdge == .trailing ? 62 : 0)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .accessibilityIdentifier("duo_toast_banner")
+struct DuoDisableVerticalBarsInSheetModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2) && !LEGACY_IOS_SDK
+        if #available(iOS 27.1, *) {
+            content.toolbarVerticalBehavior(.disabled)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+extension ToolbarItem {
+    @ToolbarContentBuilder
+    func duoVerticalPreferred(highPriority: Bool = false) -> some ToolbarContent {
+        #if compiler(>=6.2) && !LEGACY_IOS_SDK
+        if #available(iOS 27.1, *) {
+            if highPriority {
+                self
+                    .axisBehavior(.verticalPreferred)
+                    .visibilityPriority(.high)
+            } else {
+                self.axisBehavior(.verticalPreferred)
+            }
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }
 
 struct RootAdaptiveContainer: View {
     @EnvironmentObject private var store: MediaFeedStore
-    @State private var foldPosture: DuoFoldPosture = .fullyOpen
+
+    @State private var selectedTab: Int = 0
+    @State private var showAddWebsiteSheet: Bool = false
 
     var body: some View {
-        GeometryReader { proxy in
-            #if compiler(>=6.2) && !LEGACY_IOS_SDK
-            if #available(iOS 27.1, *) {
-                InnerDisplayEdgeToEdgeCanvas(proxy: proxy)
-            } else {
-                LegacyCanvas(proxy: proxy)
-            }
-            #else
-            LegacyCanvas(proxy: proxy)
-            #endif
-        }
-        .overlay(alignment: .bottom) {
-            if let message = store.toastMessage {
-                DuoSafeToastBanner(message: message)
-                    .padding(.bottom, 74)
+        ZStack(alignment: .bottom) {
+            adaptiveTabShell
+                .modifier(DuoRootPlatformModifier(foldPosture: $store.foldPosture))
+
+            if let toast = store.toastMessage {
+                DuoSafeToastBanner(message: toast)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .onAppear {
-            store.foldPosture = foldPosture
+        .sheet(isPresented: $showAddWebsiteSheet) {
+            AddWebsiteSheet()
+                .environmentObject(store)
+                .modifier(DuoDisableVerticalBarsInSheetModifier())
+        }
+        .fullScreenCover(item: $store.activeLightboxItem) { item in
+            MediaLightboxViewer(item: item)
+                .environmentObject(store)
         }
     }
 
-    /// iOS 27.1+: edge-to-edge canvas that respects the physical hinge gap
-    /// so content never renders under the fold.
-    @available(iOS 27.1, *)
-    struct InnerDisplayEdgeToEdgeCanvas: View {
-        let proxy: GeometryProxy
-        @EnvironmentObject private var store: MediaFeedStore
-        @State private var creaseInsets: EdgeInsets = EdgeInsets()
-
-        var body: some View {
-            MainFeedScreen()
-                .environmentObject(store)
-                .toolbarVerticalCompressionBehavior(.prefersTabBar)
-                .axisBehavior(.verticalPreferred)
-                .onHingeChange(isEnabled: true) { hinge in
-                    guard hinge.status == .engaged else { return }
-                    creaseInsets = EdgeInsets(
-                        top: 0,
-                        leading: 0,
-                        bottom: 0,
-                        trailing: hinge.width
-                    )
-                }
-                .ignoresSafeArea(edges: .all)
-                .safeAreaInset(edge: .trailing) {
-                    if creaseInsets.trailing > 0 {
-                        Color.clear.frame(width: creaseInsets.trailing)
+    @ViewBuilder
+    private var adaptiveTabShell: some View {
+        if #available(iOS 18.0, *) {
+            TabView(selection: $selectedTab) {
+                Tab("Feed", systemImage: "house.fill", value: 0) {
+                    NavigationStack {
+                        MainFeedScreen(showAddWebsiteSheet: $showAddWebsiteSheet)
                     }
                 }
+
+                Tab("Sources", systemImage: "globe", value: 1) {
+                    NavigationStack {
+                        SourcesManagerView(showAddSheet: $showAddWebsiteSheet)
+                            .navigationTitle("Websites")
+                    }
+                }
+
+                Tab("Favorites", systemImage: "heart.fill", value: 2) {
+                    NavigationStack {
+                        SavedMediaView()
+                    }
+                }
+            }
+            .tabViewStyle(.sidebarAdaptable)
+        } else {
+            TabView(selection: $selectedTab) {
+                NavigationStack {
+                    MainFeedScreen(showAddWebsiteSheet: $showAddWebsiteSheet)
+                }
+                .tabItem { Label("Feed", systemImage: "house.fill") }
+                .tag(0)
+
+                NavigationStack {
+                    SourcesManagerView(showAddSheet: $showAddWebsiteSheet)
+                        .navigationTitle("Websites")
+                }
+                .tabItem { Label("Sources", systemImage: "globe") }
+                .tag(1)
+
+                NavigationStack {
+                    SavedMediaView()
+                }
+                .tabItem { Label("Favorites", systemImage: "heart.fill") }
+                .tag(2)
+            }
         }
     }
+}
 
-    struct LegacyCanvas: View {
-        let proxy: GeometryProxy
-        @EnvironmentObject private var store: MediaFeedStore
+struct DuoSafeToastBanner: View {
+    let message: String
+
+    #if compiler(>=6.2) && !LEGACY_IOS_SDK
+    @available(iOS 27.1, *)
+    private struct EdgeAwareBanner: View {
+        @Environment(\.toolbarVerticalEdge) private var verticalEdge
+        let message: String
 
         var body: some View {
-            MainFeedScreen()
-                .environmentObject(store)
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(Color.black.opacity(0.78), in: Capsule())
+                .shadow(radius: 10)
+                .padding(.leading, verticalEdge == .leading ? 12 : 0)
+                .padding(.trailing, verticalEdge == .trailing ? 12 : 0)
         }
+    }
+    #endif
+
+    var body: some View {
+        #if compiler(>=6.2) && !LEGACY_IOS_SDK
+        if #available(iOS 27.1, *) {
+            EdgeAwareBanner(message: message)
+        } else {
+            fallbackBanner
+        }
+        #else
+        fallbackBanner
+        #endif
+    }
+
+    private var fallbackBanner: some View {
+        Text(message)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: Capsule())
+            .background(Color.black.opacity(0.78), in: Capsule())
+            .shadow(radius: 10)
     }
 }
