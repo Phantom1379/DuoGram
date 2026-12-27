@@ -759,22 +759,22 @@ struct MediaThumbnailCanvas: View {
             case .video:
                 ZStack {
                     LinearGradient(
-                        colors: [Color.black.opacity(0.85), Color.indigo.opacity(0.65)],
+                        colors: [Color(white: 0.14), Color(white: 0.06)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                     VStack(spacing: 8) {
                         Image(systemName: "play.circle.fill")
-                            .font(.system(size: 52))
-                            .foregroundStyle(.white)
-                            .shadow(radius: 6)
+                            .font(.system(size: showVideoOverlay ? 52 : 28))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .shadow(radius: 8)
                         if showVideoOverlay {
-                            Text("Tap to play in VLCKit • \(item.fileExtension.uppercased())")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.black.opacity(0.45), in: Capsule())
+                            Text(item.fileExtension.isEmpty ? "VIDEO" : item.fileExtension.uppercased())
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.65), in: Capsule())
                         }
                     }
                 }
@@ -1027,3 +1027,4 @@ struct TabletopControlsDeck: View {
         .background(Color(white: 0.08))
     }
 }
+
