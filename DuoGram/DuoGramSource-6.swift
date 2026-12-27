@@ -1,10 +1,11 @@
-
 // MARK: - 16. Websites & Broad Crawl Manager
 
 struct SourcesManagerView: View {
     @EnvironmentObject private var store: MediaFeedStore
     @Binding var showAddSheet: Bool
     @State private var showICloudFolderPicker: Bool = false
+    @State private var showBackupExporter: Bool = false
+    @State private var showBackupImporter: Bool = false
 
     var body: some View {
         List {
@@ -107,10 +108,35 @@ struct SourcesManagerView: View {
                         Label("Disconnect iCloud Folder", systemImage: "icloud.slash")
                     }
                 }
+
+                if let err = store.lastCloudError {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                // Guaranteed manual JSON Export / Import fallback
+                HStack(spacing: 12) {
+                    Button {
+                        showBackupExporter = true
+                    } label: {
+                        Label("Export JSON", systemImage: "square.and.arrow.up")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        showBackupImporter = true
+                    } label: {
+                        Label("Import JSON", systemImage: "square.and.arrow.down")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
             } header: {
                 Text("iCloud Auto Backup & Restore")
             } footer: {
-                Text("Once you choose an iCloud Drive folder, DuoGram automatically backs up your websites, favorites, and settings to DuoGramBackup.json and restores them automatically.")
+                Text("Once you choose an iCloud Drive folder, DuoGram automatically backs up your websites, favorites, and settings to DuoGramBackup.json off the main thread and automatically downloads & restores it on launch.")
             }
 
             // Added Websites List (Favorites Pinned First)
@@ -199,7 +225,37 @@ struct SourcesManagerView: View {
                     store.handleSelectedICloudFolder(folderURL)
                 }
             case .failure(let error):
+                store.lastCloudError = error.localizedDescription
                 store.showToast("Folder selection failed: \(error.localizedDescription)")
+            }
+        }
+        .fileExporter(
+            isPresented: $showBackupExporter,
+            document: DuoGramBackupDocument(payload: store.makeCurrentBackupPayload()),
+            contentType: .json,
+            defaultFilename: "DuoGramBackup"
+        ) { result in
+            switch result {
+            case .success:
+                store.showToast("Exported DuoGramBackup.json")
+            case .failure(let error):
+                store.lastCloudError = error.localizedDescription
+                store.showToast("Export failed: \(error.localizedDescription)")
+            }
+        }
+        .fileImporter(
+            isPresented: $showBackupImporter,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let fileURL = urls.first {
+                    store.importBackupFile(from: fileURL)
+                }
+            case .failure(let error):
+                store.lastCloudError = error.localizedDescription
+                store.showToast("Import failed: \(error.localizedDescription)")
             }
         }
         .toolbar {
