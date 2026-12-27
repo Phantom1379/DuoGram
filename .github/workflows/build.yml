@@ -57,7 +57,8 @@ jobs:
           xcodebuild -project DuoGram.xcodeproj -scheme DuoGram \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee xcodebuild.log | tail -40 || STATUS=$?
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            OTHER_SWIFT_FLAGS='$(inherited) -DLEGACY_IOS_SDK=1' build 2>&1 | tee xcodebuild.log | tail -40 || STATUS=$?
           if [ "$STATUS" -ne 0 ]; then
             echo "::error::xcodebuild exited with status $STATUS"
             grep -E "error: |fatal error:" xcodebuild.log | sort -u | head -10 | while IFS= read -r line; do
