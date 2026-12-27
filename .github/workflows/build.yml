@@ -1,0 +1,79 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Generate app icon
+        run: |
+          python3 -m pip install --user --quiet pillow || python3 -m pip install --user --quiet --break-system-packages pillow
+          mkdir -p DuoGram/Assets.xcassets/AppIcon.appiconset
+          echo '{"info":{"author":"xcode","version":1}}' > DuoGram/Assets.xcassets/Contents.json
+          echo '{"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > DuoGram/Assets.xcassets/AppIcon.appiconset/Contents.json
+          python3 -c '
+          import math
+          from PIL import Image, ImageDraw
+          W = 1024
+          img = Image.new("RGB", (W, W), (10, 10, 12))
+          d = ImageDraw.Draw(img)
+          cx, cy, R, w = W//2, W//2, 340, 74
+          for a in range(0, 360, 2):
+              t = a / 360.0
+              col = (int(125 + 130 * t), int(45 + 30 * t), int(225 - 175 * t))
+              x = cx + R * math.cos(math.radians(a))
+              y = cy + R * math.sin(math.radians(a))
+              d.ellipse([x - w/2, y - w/2, x + w/2, y + w/2], fill=col)
+          d.ellipse([cx-140, cy-140, cx+140, cy+140], fill=(255, 255, 255))
+          img.save("DuoGram/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png")
+          print("icon written")
+          '
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned
+        run: |
+          set -o pipefail
+          STATUS=0
+          xcodebuild -project DuoGram.xcodeproj -scheme DuoGram \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee xcodebuild.log | tail -40 || STATUS=$?
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::xcodebuild exited with status $STATUS"
+            grep -E "error: |fatal error:" xcodebuild.log | sort -u | head -10 | while IFS= read -r line; do
+              echo "::error::${line:0:300}"
+            done
+            exit "$STATUS"
+          fi
+      - name: Package IPA
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Release-iphoneos/DuoGram.app out/Payload/
+          cd out && zip -qry DuoGram.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DuoGram-ipa
+          path: out/DuoGram.ipa
+          retention-days: 30
+      - name: Attach to rolling release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: out/DuoGram.ipa
+      - name: Attach to versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/DuoGram.ipa
