@@ -1,9 +1,285 @@
-// MARK: - 5. App State Store
+// MARK: - 4. Media Downloader (MIME-Aware Photos Library + Files Fallback)
+
+enum DownloadResultMessage: Equatable {
+    case savedToPhotos
+    case savedToFiles(URL)
+    case failed(String)
+}
+
+final class MediaDownloadService {
+    static let shared = MediaDownloadService()
+
+    func download(_ item: ScrapedMediaItem) async -> DownloadResultMessage {
+        do {
+            let (tempLocalURL, response) = try await URLSession.shared.download(from: item.mediaURL)
+
+            // Infer a reliable file extension from MIME type for extensionless CDN/pictrs URLs
+            let resolvedExt = inferExtension(for: item, response: response)
+            let baseName = "duogram_\(item.id.uuidString.prefix(8))"
+            let fileName = "\(baseName).\(resolvedExt)"
+
+            let downloadsDir = try ensureDownloadsDirectory()
+            let destinationURL = downloadsDir.appendingPathComponent(fileName)
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                try FileManager.default.removeItem(at: destinationURL)
+            }
+            try FileManager.default.moveItem(at: tempLocalURL, to: destinationURL)
+
+            let photosCompatibleVideoExts: Set<String> = ["mp4", "mov", "m4v"]
+            let canSaveToPhotos = (item.kind != .video) || photosCompatibleVideoExts.contains(resolvedExt)
+
+            if canSaveToPhotos {
+                let authStatus = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                if authStatus == .authorized || authStatus == .limited {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        if item.kind == .video {
+                            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: destinationURL)
+                        } else {
+                            PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: destinationURL)
+                        }
+                    }
+                    // Clean up temporary copy after successful Photos Library save to avoid double storage
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    return .savedToPhotos
+                }
+            }
+
+            return .savedToFiles(destinationURL)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private func inferExtension(for item: ScrapedMediaItem, response: URLResponse) -> String {
+        if let mime = response.mimeType,
+           let utType = UTType(mimeType: mime),
+           let preferred = utType.preferredFilenameExtension,
+           !preferred.isEmpty {
+            return preferred.lowercased()
+        }
+        if !item.fileExtension.isEmpty {
+            return item.fileExtension
+        }
+        switch item.kind {
+        case .image: return "jpg"
+        case .gif:   return "gif"
+        case .video: return "mp4"
+        }
+    }
+
+    private func ensureDownloadsDirectory() throws -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let folder = docs.appendingPathComponent("DuoGramDownloads", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: folder.path) {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        return folder
+    }
+}
+
+// MARK: - 4b. iCloud Drive Folder Auto Backup & Restore Service (Eviction-Safe)
+
+enum CloudBackupReadOutcome {
+    case found(DuoGramBackupPayload)
+    case notFound
+    case evictedDownloadTimedOut
+}
+
+actor ICloudFolderBackupManager {
+    static let shared = ICloudFolderBackupManager()
+
+    private let bookmarkKey = "duogram_icloud_folder_bookmark_v1"
+    private let folderNameKey = "duogram_icloud_folder_name_v1"
+    private let lastBackupKey = "duogram_icloud_last_backup_v1"
+    private let backupFileName = "DuoGramBackup.json"
+
+    private var activeSessionFolderURL: URL?
+
+    nonisolated var savedFolderName: String? {
+        UserDefaults.standard.string(forKey: folderNameKey)
+    }
+
+    nonisolated var lastBackupDate: Date? {
+        UserDefaults.standard.object(forKey: lastBackupKey) as? Date
+    }
+
+    nonisolated var hasLinkedFolder: Bool {
+        UserDefaults.standard.data(forKey: bookmarkKey) != nil
+    }
+
+    func linkFolder(_ folderURL: URL) throws -> String {
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { folderURL.stopAccessingSecurityScopedResource() }
+        }
+
+        activeSessionFolderURL = folderURL
+
+        let bookmarkData: Data
+        do {
+            bookmarkData = try folderURL.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        } catch {
+            bookmarkData = try folderURL.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        }
+
+        UserDefaults.standard.set(bookmarkData, forKey: bookmarkKey)
+        let name = folderURL.lastPathComponent.isEmpty ? "iCloud Folder" : folderURL.lastPathComponent
+        UserDefaults.standard.set(name, forKey: folderNameKey)
+        return name
+    }
+
+    func disconnectFolder() {
+        activeSessionFolderURL = nil
+        UserDefaults.standard.removeObject(forKey: bookmarkKey)
+        UserDefaults.standard.removeObject(forKey: folderNameKey)
+        UserDefaults.standard.removeObject(forKey: lastBackupKey)
+    }
+
+    private func resolveLinkedFolder() throws -> URL {
+        if let data = UserDefaults.standard.data(forKey: bookmarkKey) {
+            var isStale = false
+            do {
+                let url = try URL(
+                    resolvingBookmarkData: data,
+                    options: [],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                )
+                if isStale {
+                    _ = try? linkFolder(url)
+                }
+                return url
+            } catch {
+                if let fallback = activeSessionFolderURL {
+                    return fallback
+                }
+                throw error
+            }
+        }
+        if let fallback = activeSessionFolderURL {
+            return fallback
+        }
+        throw CocoaError(.fileNoSuchFile)
+    }
+
+    func writeBackup(_ payload: DuoGramBackupPayload) throws -> Date {
+        let folderURL = try resolveLinkedFolder()
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { folderURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let targetURL = folderURL.appendingPathComponent(backupFileName)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(payload)
+
+        var coordinatorError: NSError?
+        var writeError: Error?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(
+            writingItemAt: targetURL,
+            options: .forReplacing,
+            error: &coordinatorError
+        ) { coordinatedURL in
+            do {
+                try data.write(to: coordinatedURL, options: .atomic)
+            } catch {
+                writeError = error
+            }
+        }
+
+        if let err = coordinatorError ?? writeError {
+            throw err
+        }
+
+        let now = Date()
+        UserDefaults.standard.set(now, forKey: lastBackupKey)
+        return now
+    }
+
+    /// Reads `DuoGramBackup.json` safely, waiting for evicted `.icloud` placeholders
+    /// so linking a folder on a new device never overwrites an existing cloud backup.
+    func readBackup() async throws -> CloudBackupReadOutcome {
+        let folderURL = try resolveLinkedFolder()
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { folderURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let targetURL = folderURL.appendingPathComponent(backupFileName)
+        let placeholderURL = folderURL.appendingPathComponent(".\(backupFileName).icloud")
+        let fm = FileManager.default
+
+        let hasEvictedPlaceholder = fm.fileExists(atPath: placeholderURL.path)
+        if hasEvictedPlaceholder {
+            try? fm.startDownloadingUbiquitousItem(at: targetURL)
+            // Poll briefly up to 6 seconds for iCloud Drive to hydrate the file locally
+            for _ in 0..<12 {
+                if fm.fileExists(atPath: targetURL.path) { break }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            if !fm.fileExists(atPath: targetURL.path) {
+                return .evictedDownloadTimedOut
+            }
+        } else {
+            try? fm.startDownloadingUbiquitousItem(at: targetURL)
+        }
+
+        var coordinatorError: NSError?
+        var readResult: DuoGramBackupPayload?
+        var readError: Error?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(
+            readingItemAt: targetURL,
+            options: [],
+            error: &coordinatorError
+        ) { coordinatedURL in
+            do {
+                let data = try Data(contentsOf: coordinatedURL)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                readResult = try decoder.decode(DuoGramBackupPayload.self, from: data)
+            } catch {
+                readError = error
+            }
+        }
+
+        if let err = coordinatorError ?? readError {
+            let nsErr = err as NSError
+            if nsErr.domain == NSCocoaErrorDomain &&
+                (nsErr.code == NSFileReadNoSuchFileError || nsErr.code == NSFileNoSuchFileError) {
+                return hasEvictedPlaceholder ? .evictedDownloadTimedOut : .notFound
+            }
+            if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+                return hasEvictedPlaceholder ? .evictedDownloadTimedOut : .notFound
+            }
+            throw err
+        }
+
+        if let payload = readResult {
+            return .found(payload)
+        }
+        return .notFound
+    }
+}
+
+// MARK: - 5. App State Store (Single Source of Truth for Favorites & Bookmarks)
 
 @MainActor
 final class MediaFeedStore: ObservableObject {
 
-    // User-added websites
     @Published var sources: [WebsiteSource] = [] {
         didSet {
             persistSources()
@@ -11,25 +287,41 @@ final class MediaFeedStore: ObservableObject {
         }
     }
 
-    // Scraped feed items (current session + restored favorites)
     @Published var items: [ScrapedMediaItem] = []
 
-    // Persisted favorite media items (survive restarts & sync via iCloud folder)
+    // Single source of truth for Favorites & Bookmarks (both persisted + iCloud synced)
     @Published var favoriteItems: [ScrapedMediaItem] = [] {
         didSet {
+            favoriteURLSet = Set(favoriteItems.map { $0.mediaURL.absoluteString })
             persistFavorites()
             scheduleAutoBackup()
         }
     }
 
+    @Published var bookmarkedItems: [ScrapedMediaItem] = [] {
+        didSet {
+            bookmarkedURLSet = Set(bookmarkedItems.map { $0.mediaURL.absoluteString })
+            persistBookmarks()
+            scheduleAutoBackup()
+        }
+    }
+
+    private var favoriteURLSet: Set<String> = []
+    private var bookmarkedURLSet: Set<String> = []
+    private var sessionSeenMediaURLs: Set<String> = []
+
     // UI Controls & Filters
     @Published var layoutMode: FeedLayoutMode = .classic
     @Published var selectedKindFilter: MediaKind? = nil
-    @Published var selectedSourceID: UUID? = nil // nil = All Websites
+    @Published var selectedSourceID: UUID? = nil
     @Published var showBookmarksOnly: Bool = false
     @Published var showFavoritesOnly: Bool = false
 
-    // Crawler Configuration (Broad scan defaults to 12 subsequent pages >= 10, uncensored by default)
+    // iPhone Duo Live Fold Posture & Split Inspector Selection
+    @Published var foldPosture: DuoFoldPosture = .fullyOpen
+    @Published var selectedInspectorItem: ScrapedMediaItem? = nil
+
+    // Crawler Configuration
     @Published var subsequentPagesPerSite: Int = 12 {
         didSet { scheduleAutoBackup() }
     }
@@ -66,6 +358,7 @@ final class MediaFeedStore: ObservableObject {
 
     private let sourcesStorageKey = "duogram_saved_sources_v1"
     private let favoritesStorageKey = "duogram_saved_favorites_v1"
+    private let bookmarksStorageKey = "duogram_saved_bookmarks_v1"
     private let uncensoredStorageKey = "duogram_uncensored_mode_v1"
     private let autoSyncStorageKey = "duogram_auto_cloud_sync_v1"
 
@@ -82,25 +375,21 @@ final class MediaFeedStore: ObservableObject {
 
         loadSources()
         loadFavorites()
+        loadBookmarks()
 
-        // Seed feed with persisted favorites so user immediately sees their saved media.
         if !favoriteItems.isEmpty {
             items = favoriteItems
         }
 
         if sources.isEmpty {
-            // Starter public media-rich websites so the user can test immediately.
             sources = [
                 WebsiteSource(rawURLString: "https://commons.wikimedia.org/wiki/Main_Page", displayName: "Wikimedia Commons"),
-                WebsiteSource(rawURLString: "https://www.nasa.gov/images/", displayName: "NASA Images")
+                WebsiteSource(rawURLString: "https://www.nasa.gov/images", displayName: "NASA Images")
             ]
         }
 
-        // Mark initialization complete BEFORE enabling auto-backup so startup loads
-        // never accidentally overwrite a newer iCloud backup.
         isInitializing = false
 
-        // Auto-restore from linked iCloud Drive folder on launch if enabled.
         if cloudManager.hasLinkedFolder && autoCloudSyncEnabled {
             Task {
                 await autoRestoreOnLaunchIfAvailable()
@@ -108,7 +397,16 @@ final class MediaFeedStore: ObservableObject {
         }
     }
 
-    /// Sources sorted with favorited websites pinned first.
+    // MARK: Query Helpers
+
+    func isFavorite(_ item: ScrapedMediaItem) -> Bool {
+        favoriteURLSet.contains(item.mediaURL.absoluteString)
+    }
+
+    func isBookmarked(_ item: ScrapedMediaItem) -> Bool {
+        bookmarkedURLSet.contains(item.mediaURL.absoluteString)
+    }
+
     var sortedSources: [WebsiteSource] {
         sources.sorted { lhs, rhs in
             if lhs.isFavorite != rhs.isFavorite {
@@ -118,7 +416,6 @@ final class MediaFeedStore: ObservableObject {
         }
     }
 
-    /// Filtered media items respecting active site, media kind, favorites, and bookmark toggles.
     var filteredItems: [ScrapedMediaItem] {
         items.filter { item in
             if let siteID = selectedSourceID, item.sourceSiteID != siteID {
@@ -127,10 +424,10 @@ final class MediaFeedStore: ObservableObject {
             if let kind = selectedKindFilter, item.kind != kind {
                 return false
             }
-            if showBookmarksOnly && !item.isBookmarked {
+            if showBookmarksOnly && !isBookmarked(item) {
                 return false
             }
-            if showFavoritesOnly && !item.isFavorite {
+            if showFavoritesOnly && !isFavorite(item) {
                 return false
             }
             return true
@@ -166,6 +463,12 @@ final class MediaFeedStore: ObservableObject {
         items.removeAll { $0.sourceSiteID == source.id }
         if selectedSourceID == source.id {
             selectedSourceID = nil
+        }
+        if selectedInspectorItem?.sourceSiteID == source.id {
+            selectedInspectorItem = nil
+        }
+        if activeLightboxItem?.sourceSiteID == source.id {
+            activeLightboxItem = nil
         }
     }
 
@@ -233,9 +536,7 @@ final class MediaFeedStore: ObservableObject {
     private func runCrawl(for source: WebsiteSource) async {
         crawlProgress.activeDomain = source.displayName
         crawlProgress.pagesVisited = 0
-
-        let existingURLs = Set(items.map { $0.mediaURL.absoluteString })
-        var seenInSession = existingURLs
+        sessionSeenMediaURLs = Set(items.map { $0.mediaURL.absoluteString })
 
         do {
             let summary = try await crawler.crawl(
@@ -247,13 +548,9 @@ final class MediaFeedStore: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     self.crawlProgress.pagesVisited = pagesVisited
-                    let favoriteURLs = Set(self.favoriteItems.map { $0.mediaURL.absoluteString })
                     var uniqueToAppend: [ScrapedMediaItem] = []
-                    for var item in freshBatch {
-                        if seenInSession.insert(item.mediaURL.absoluteString).inserted {
-                            if favoriteURLs.contains(item.mediaURL.absoluteString) {
-                                item.isFavorite = true
-                            }
+                    for item in freshBatch {
+                        if self.sessionSeenMediaURLs.insert(item.mediaURL.absoluteString).inserted {
                             uniqueToAppend.append(item)
                         }
                     }
@@ -280,54 +577,41 @@ final class MediaFeedStore: ObservableObject {
     // MARK: Item Interactions
 
     func toggleBookmark(for item: ScrapedMediaItem) {
-        guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[idx].isBookmarked.toggle()
-        if activeLightboxItem?.id == item.id {
-            activeLightboxItem = items[idx]
+        let targetURL = item.mediaURL.absoluteString
+        if let existingIdx = bookmarkedItems.firstIndex(where: { $0.mediaURL.absoluteString == targetURL }) {
+            bookmarkedItems.remove(at: existingIdx)
+            showToast("Removed Bookmark")
+        } else {
+            bookmarkedItems.insert(item, at: 0)
+            showToast("Bookmarked")
         }
     }
 
     func toggleFavorite(for item: ScrapedMediaItem) {
         let targetURL = item.mediaURL.absoluteString
-        let willBeFavorite: Bool
-
-        if let existingFavIdx = favoriteItems.firstIndex(where: { $0.mediaURL.absoluteString == targetURL }) {
-            favoriteItems.remove(at: existingFavIdx)
-            willBeFavorite = false
+        if let existingIdx = favoriteItems.firstIndex(where: { $0.mediaURL.absoluteString == targetURL }) {
+            favoriteItems.remove(at: existingIdx)
+            showToast("Removed from Favorites")
         } else {
-            var favorited = item
-            favorited.isFavorite = true
-            favoriteItems.insert(favorited, at: 0)
-            willBeFavorite = true
+            favoriteItems.insert(item, at: 0)
+            showToast("Added to Favorites")
         }
-
-        // Sync flag across the active feed items & lightbox.
-        for idx in items.indices where items[idx].mediaURL.absoluteString == targetURL {
-            items[idx].isFavorite = willBeFavorite
-        }
-        if activeLightboxItem?.mediaURL.absoluteString == targetURL {
-            activeLightboxItem?.isFavorite = willBeFavorite
-        }
-
-        showToast(willBeFavorite ? "Added to Favorites" : "Removed from Favorites")
     }
 
     // MARK: iCloud Drive Folder Auto Backup & Restore
 
-    /// Builds a snapshot of the current backup payload.
     func makeCurrentBackupPayload() -> DuoGramBackupPayload {
         DuoGramBackupPayload(
             updatedAt: Date(),
             sources: sources,
             favoriteItems: favoriteItems,
+            bookmarkedItems: bookmarkedItems,
             subsequentPagesPerSite: subsequentPagesPerSite,
             allowCrossDomainCrawl: allowCrossDomainCrawl,
             uncensoredMode: uncensoredMode
         )
     }
 
-    /// Called when the user selects an iCloud Drive folder from the document picker.
-    /// Automatically restores if a backup already exists there; otherwise creates the first backup.
     func handleSelectedICloudFolder(_ url: URL) {
         lastCloudError = nil
         isCloudSyncing = true
@@ -337,12 +621,17 @@ final class MediaFeedStore: ObservableObject {
                 iCloudFolderName = folderName
                 showToast("Linked folder: \(folderName)")
 
-                if let existingBackup = try await cloudManager.readBackup() {
+                switch try await cloudManager.readBackup() {
+                case .found(let existingBackup):
                     applyRestoredBackup(existingBackup)
                     lastCloudError = nil
                     showToast("Auto-restored \(existingBackup.sources.count) sites & \(existingBackup.favoriteItems.count) favorites")
-                } else {
+                case .notFound:
                     await performCloudBackupNow(silent: false)
+                case .evictedDownloadTimedOut:
+                    // Protect existing iCloud backup from being overwritten while iCloud Drive is still downloading
+                    lastCloudError = "Existing iCloud backup is still downloading. Tap Restore in a moment."
+                    showToast("Backup is downloading from iCloud — tap Restore shortly.")
                 }
             } catch {
                 lastCloudError = error.localizedDescription
@@ -352,7 +641,6 @@ final class MediaFeedStore: ObservableObject {
         }
     }
 
-    /// Imports a standalone DuoGram JSON backup file directly.
     func importBackupFile(from url: URL) {
         Task {
             let accessed = url.startAccessingSecurityScopedResource()
@@ -392,7 +680,6 @@ final class MediaFeedStore: ObservableObject {
 
         autoBackupTask?.cancel()
         autoBackupTask = Task {
-            // Debounce rapid changes by 1.2 seconds before writing to iCloud Drive.
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             if Task.isCancelled { return }
             await performCloudBackupNow(silent: true)
@@ -435,13 +722,17 @@ final class MediaFeedStore: ObservableObject {
         defer { isCloudSyncing = false }
 
         do {
-            if let backup = try await cloudManager.readBackup() {
+            switch try await cloudManager.readBackup() {
+            case .found(let backup):
                 applyRestoredBackup(backup)
                 lastCloudError = nil
                 showToast("Restored \(backup.sources.count) sites & \(backup.favoriteItems.count) favorites")
-            } else {
+            case .notFound:
                 lastCloudError = "No DuoGramBackup.json found in this folder yet."
                 showToast("No DuoGram backup found in this folder yet.")
+            case .evictedDownloadTimedOut:
+                lastCloudError = "iCloud is still downloading DuoGramBackup.json. Try again shortly."
+                showToast("iCloud file still downloading — try again shortly.")
             }
         } catch {
             lastCloudError = error.localizedDescription
@@ -451,9 +742,8 @@ final class MediaFeedStore: ObservableObject {
 
     private func autoRestoreOnLaunchIfAvailable() async {
         do {
-            guard let backup = try await cloudManager.readBackup() else { return }
+            guard case .found(let backup) = try await cloudManager.readBackup() else { return }
             let localLastBackup = cloudManager.lastBackupDate ?? .distantPast
-            // Auto-restore if the iCloud backup is newer than our last local write or if local favorites are empty.
             if backup.updatedAt > localLastBackup || (favoriteItems.isEmpty && !backup.favoriteItems.isEmpty) {
                 applyRestoredBackup(backup)
                 lastCloudError = nil
@@ -470,12 +760,12 @@ final class MediaFeedStore: ObservableObject {
 
         sources = backup.sources
         favoriteItems = backup.favoriteItems
+        bookmarkedItems = backup.bookmarkedItems
         subsequentPagesPerSite = max(10, backup.subsequentPagesPerSite)
         allowCrossDomainCrawl = backup.allowCrossDomainCrawl
         uncensoredMode = backup.uncensoredMode
         lastCloudBackupDate = backup.updatedAt
 
-        // Merge restored favorites into the live feed without duplicates.
         let existingURLs = Set(items.map { $0.mediaURL.absoluteString })
         let missingFavs = backup.favoriteItems.filter { !existingURLs.contains($0.mediaURL.absoluteString) }
         if !missingFavs.isEmpty {
@@ -540,5 +830,21 @@ final class MediaFeedStore: ObservableObject {
             return
         }
         favoriteItems = decoded
+        favoriteURLSet = Set(decoded.map { $0.mediaURL.absoluteString })
+    }
+
+    private func persistBookmarks() {
+        if let encoded = try? JSONEncoder().encode(bookmarkedItems) {
+            UserDefaults.standard.set(encoded, forKey: bookmarksStorageKey)
+        }
+    }
+
+    private func loadBookmarks() {
+        guard let data = UserDefaults.standard.data(forKey: bookmarksStorageKey),
+              let decoded = try? JSONDecoder().decode([ScrapedMediaItem].self, from: data) else {
+            return
+        }
+        bookmarkedItems = decoded
+        bookmarkedURLSet = Set(decoded.map { $0.mediaURL.absoluteString })
     }
 }
