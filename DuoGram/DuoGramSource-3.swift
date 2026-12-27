@@ -1,7 +1,3 @@
-import SwiftUI
-import Foundation
-
-
 // MARK: - 5. App State Store
 
 @MainActor
@@ -51,6 +47,7 @@ final class MediaFeedStore: ObservableObject {
     // iCloud Folder Auto Backup & Restore State
     @Published var iCloudFolderName: String? = nil
     @Published var lastCloudBackupDate: Date? = nil
+    @Published var lastCloudError: String? = nil
     @Published var autoCloudSyncEnabled: Bool = true {
         didSet { UserDefaults.standard.set(autoCloudSyncEnabled, forKey: autoSyncStorageKey) }
     }
@@ -64,6 +61,7 @@ final class MediaFeedStore: ObservableObject {
     private let cloudManager = ICloudFolderBackupManager.shared
     private var activeCrawlTask: Task<Void, Never>?
     private var autoBackupTask: Task<Void, Never>?
+    private var isInitializing: Bool = true
     private var isRestoringFromCloud: Bool = false
 
     private let sourcesStorageKey = "duogram_saved_sources_v1"
@@ -97,6 +95,10 @@ final class MediaFeedStore: ObservableObject {
                 WebsiteSource(rawURLString: "https://www.nasa.gov/images/", displayName: "NASA Images")
             ]
         }
+
+        // Mark initialization complete BEFORE enabling auto-backup so startup loads
+        // never accidentally overwrite a newer iCloud backup.
+        isInitializing = false
 
         // Auto-restore from linked iCloud Drive folder on launch if enabled.
         if cloudManager.hasLinkedFolder && autoCloudSyncEnabled {
@@ -312,36 +314,79 @@ final class MediaFeedStore: ObservableObject {
 
     // MARK: iCloud Drive Folder Auto Backup & Restore
 
+    /// Builds a snapshot of the current backup payload.
+    func makeCurrentBackupPayload() -> DuoGramBackupPayload {
+        DuoGramBackupPayload(
+            updatedAt: Date(),
+            sources: sources,
+            favoriteItems: favoriteItems,
+            subsequentPagesPerSite: subsequentPagesPerSite,
+            allowCrossDomainCrawl: allowCrossDomainCrawl,
+            uncensoredMode: uncensoredMode
+        )
+    }
+
     /// Called when the user selects an iCloud Drive folder from the document picker.
     /// Automatically restores if a backup already exists there; otherwise creates the first backup.
     func handleSelectedICloudFolder(_ url: URL) {
-        do {
-            let folderName = try cloudManager.linkFolder(url)
-            iCloudFolderName = folderName
-            showToast("Linked iCloud folder: \(folderName)")
+        lastCloudError = nil
+        isCloudSyncing = true
+        Task {
+            do {
+                let folderName = try await cloudManager.linkFolder(url)
+                iCloudFolderName = folderName
+                showToast("Linked folder: \(folderName)")
 
-            Task {
-                if let existingBackup = try? cloudManager.readBackup() {
+                if let existingBackup = try await cloudManager.readBackup() {
                     applyRestoredBackup(existingBackup)
+                    lastCloudError = nil
                     showToast("Auto-restored \(existingBackup.sources.count) sites & \(existingBackup.favoriteItems.count) favorites")
                 } else {
                     await performCloudBackupNow(silent: false)
                 }
+            } catch {
+                lastCloudError = error.localizedDescription
+                showToast("Folder link failed: \(error.localizedDescription)")
             }
-        } catch {
-            showToast("Could not access folder: \(error.localizedDescription)")
+            isCloudSyncing = false
+        }
+    }
+
+    /// Imports a standalone DuoGram JSON backup file directly.
+    func importBackupFile(from url: URL) {
+        Task {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let backup = try decoder.decode(DuoGramBackupPayload.self, from: data)
+                applyRestoredBackup(backup)
+                lastCloudError = nil
+                showToast("Imported \(backup.sources.count) sites & \(backup.favoriteItems.count) favorites")
+            } catch {
+                lastCloudError = error.localizedDescription
+                showToast("Import failed: \(error.localizedDescription)")
+            }
         }
     }
 
     func disconnectICloudFolder() {
-        cloudManager.disconnectFolder()
-        iCloudFolderName = nil
-        lastCloudBackupDate = nil
-        showToast("Disconnected iCloud backup folder")
+        Task {
+            await cloudManager.disconnectFolder()
+            iCloudFolderName = nil
+            lastCloudBackupDate = nil
+            lastCloudError = nil
+            showToast("Disconnected iCloud backup folder")
+        }
     }
 
     func scheduleAutoBackup() {
-        guard !isRestoringFromCloud,
+        guard !isInitializing,
+              !isRestoringFromCloud,
               autoCloudSyncEnabled,
               cloudManager.hasLinkedFolder else { return }
 
@@ -355,7 +400,7 @@ final class MediaFeedStore: ObservableObject {
     }
 
     func performCloudBackupNow(silent: Bool = false) async {
-        guard cloudManager.hasLinkedFolder else {
+        guard cloudManager.hasLinkedFolder || iCloudFolderName != nil else {
             if !silent { showToast("Choose an iCloud folder first.") }
             return
         }
@@ -363,30 +408,25 @@ final class MediaFeedStore: ObservableObject {
         isCloudSyncing = true
         defer { isCloudSyncing = false }
 
-        let payload = DuoGramBackupPayload(
-            updatedAt: Date(),
-            sources: sources,
-            favoriteItems: favoriteItems,
-            subsequentPagesPerSite: subsequentPagesPerSite,
-            allowCrossDomainCrawl: allowCrossDomainCrawl,
-            uncensoredMode: uncensoredMode
-        )
+        let payload = makeCurrentBackupPayload()
 
         do {
-            let savedDate = try cloudManager.writeBackup(payload)
+            let savedDate = try await cloudManager.writeBackup(payload)
             lastCloudBackupDate = savedDate
+            lastCloudError = nil
             if !silent {
-                showToast("Backed up to iCloud (\(iCloudFolderName ?? "Folder"))")
+                showToast("Backed up to \(iCloudFolderName ?? "iCloud Folder")")
             }
         } catch {
+            lastCloudError = error.localizedDescription
             if !silent {
-                showToast("iCloud backup failed: \(error.localizedDescription)")
+                showToast("Backup failed: \(error.localizedDescription)")
             }
         }
     }
 
     func restoreFromICloudFolderNow() async {
-        guard cloudManager.hasLinkedFolder else {
+        guard cloudManager.hasLinkedFolder || iCloudFolderName != nil else {
             showToast("Choose an iCloud folder first.")
             return
         }
@@ -395,24 +435,32 @@ final class MediaFeedStore: ObservableObject {
         defer { isCloudSyncing = false }
 
         do {
-            if let backup = try cloudManager.readBackup() {
+            if let backup = try await cloudManager.readBackup() {
                 applyRestoredBackup(backup)
+                lastCloudError = nil
                 showToast("Restored \(backup.sources.count) sites & \(backup.favoriteItems.count) favorites")
             } else {
+                lastCloudError = "No DuoGramBackup.json found in this folder yet."
                 showToast("No DuoGram backup found in this folder yet.")
             }
         } catch {
+            lastCloudError = error.localizedDescription
             showToast("Restore failed: \(error.localizedDescription)")
         }
     }
 
     private func autoRestoreOnLaunchIfAvailable() async {
-        guard let backup = try? cloudManager.readBackup() else { return }
-        let localLastBackup = cloudManager.lastBackupDate ?? .distantPast
-        // Auto-restore if the iCloud backup is newer than our last local write or if local favorites are empty.
-        if backup.updatedAt > localLastBackup || (favoriteItems.isEmpty && !backup.favoriteItems.isEmpty) {
-            applyRestoredBackup(backup)
-            showToast("Synced latest backup from iCloud")
+        do {
+            guard let backup = try await cloudManager.readBackup() else { return }
+            let localLastBackup = cloudManager.lastBackupDate ?? .distantPast
+            // Auto-restore if the iCloud backup is newer than our last local write or if local favorites are empty.
+            if backup.updatedAt > localLastBackup || (favoriteItems.isEmpty && !backup.favoriteItems.isEmpty) {
+                applyRestoredBackup(backup)
+                lastCloudError = nil
+                showToast("Synced latest backup from iCloud")
+            }
+        } catch {
+            lastCloudError = error.localizedDescription
         }
     }
 
