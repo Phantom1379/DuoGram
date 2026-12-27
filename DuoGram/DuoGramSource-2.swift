@@ -1,3 +1,6 @@
+import Foundation
+import Photos
+
 
 // MARK: - 4. Media Downloader (Photos Library + Files Fallback)
 
