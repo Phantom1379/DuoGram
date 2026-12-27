@@ -195,6 +195,27 @@ struct DuoGramBackupPayload: Codable {
     var uncensoredMode: Bool
 }
 
+/// FileDocument wrapper enabling one-tap JSON backup export as a guaranteed fallback.
+struct DuoGramBackupDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+
+    init(payload: DuoGramBackupPayload) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        self.data = (try? encoder.encode(payload)) ?? Data()
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
 /// Real-time progress snapshot emitted by the crawler.
 struct CrawlProgress: Equatable {
     var isScanning: Bool = false
@@ -277,8 +298,8 @@ actor MediaCrawlerEngine {
                         guard let self = self else { return (pageURL, "", [], []) }
                         do {
                             let (html, finalURL) = try await self.fetchHTML(from: pageURL, uncensored: uncensoredMode)
-                            let title = (await self.extractTitle(from: html)) ?? finalURL.host ?? source.displayName
-                            let media = await self.extractMediaItems(
+                            let title = self.extractTitle(from: html) ?? finalURL.host ?? source.displayName
+                            let media = self.extractMediaItems(
                                 from: html,
                                 baseURL: finalURL,
                                 sourceSiteID: source.id,
@@ -286,7 +307,7 @@ actor MediaCrawlerEngine {
                                 pageTitle: title,
                                 uncensored: uncensoredMode
                             )
-                            let links = await self.extractSubsequentLinks(
+                            let links = self.extractSubsequentLinks(
                                 from: html,
                                 baseURL: finalURL,
                                 seedHost: seedHost,

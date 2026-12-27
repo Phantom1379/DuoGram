@@ -1,7 +1,3 @@
-import Foundation
-import Photos
-
-
 // MARK: - 4. Media Downloader (Photos Library + Files Fallback)
 
 enum DownloadResultMessage: Equatable {
@@ -65,9 +61,10 @@ final class MediaDownloadService {
 
 // MARK: - 4b. iCloud Drive Folder Auto Backup & Restore Service
 
-/// Persists a security-scoped bookmark to a user-selected iCloud Drive folder
-/// and coordinates automatic JSON backup and restore of websites, favorites, and settings.
-final class ICloudFolderBackupManager {
+/// Actor that persists a security-scoped bookmark to a user-selected iCloud Drive folder
+/// and performs all NSFileCoordinator I/O strictly off the MainActor to prevent iOS deadlocks
+/// and properly trigger downloads of evicted `.icloud` placeholder files.
+actor ICloudFolderBackupManager {
     static let shared = ICloudFolderBackupManager()
 
     private let bookmarkKey = "duogram_icloud_folder_bookmark_v1"
@@ -75,15 +72,19 @@ final class ICloudFolderBackupManager {
     private let lastBackupKey = "duogram_icloud_last_backup_v1"
     private let backupFileName = "DuoGramBackup.json"
 
-    var savedFolderName: String? {
+    // Keeps the active security-scoped URL in memory for the current session even if
+    // a provider restricts persistent bookmark creation.
+    private var activeSessionFolderURL: URL?
+
+    nonisolated var savedFolderName: String? {
         UserDefaults.standard.string(forKey: folderNameKey)
     }
 
-    var lastBackupDate: Date? {
+    nonisolated var lastBackupDate: Date? {
         UserDefaults.standard.object(forKey: lastBackupKey) as? Date
     }
 
-    var hasLinkedFolder: Bool {
+    nonisolated var hasLinkedFolder: Bool {
         UserDefaults.standard.data(forKey: bookmarkKey) != nil
     }
 
@@ -94,19 +95,33 @@ final class ICloudFolderBackupManager {
             if accessed { folderURL.stopAccessingSecurityScopedResource() }
         }
 
-        let bookmarkData = try folderURL.bookmarkData(
-            options: [],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
+        activeSessionFolderURL = folderURL
+
+        // On iOS, `.minimalBookmark` is the most reliable option for iCloud Drive folders.
+        let bookmarkData: Data
+        do {
+            bookmarkData = try folderURL.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        } catch {
+            bookmarkData = try folderURL.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        }
+
         UserDefaults.standard.set(bookmarkData, forKey: bookmarkKey)
-        let name = folderURL.lastPathComponent
+        let name = folderURL.lastPathComponent.isEmpty ? "iCloud Folder" : folderURL.lastPathComponent
         UserDefaults.standard.set(name, forKey: folderNameKey)
         return name
     }
 
     /// Clears the linked iCloud Drive folder bookmark.
     func disconnectFolder() {
+        activeSessionFolderURL = nil
         UserDefaults.standard.removeObject(forKey: bookmarkKey)
         UserDefaults.standard.removeObject(forKey: folderNameKey)
         UserDefaults.standard.removeObject(forKey: lastBackupKey)
@@ -114,23 +129,33 @@ final class ICloudFolderBackupManager {
 
     /// Resolves the stored security-scoped bookmark back to an accessible folder URL.
     private func resolveLinkedFolder() throws -> URL {
-        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else {
-            throw CocoaError(.fileNoSuchFile)
+        if let data = UserDefaults.standard.data(forKey: bookmarkKey) {
+            var isStale = false
+            do {
+                let url = try URL(
+                    resolvingBookmarkData: data,
+                    options: [],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                )
+                if isStale {
+                    _ = try? linkFolder(url)
+                }
+                return url
+            } catch {
+                if let fallback = activeSessionFolderURL {
+                    return fallback
+                }
+                throw error
+            }
         }
-        var isStale = false
-        let url = try URL(
-            resolvingBookmarkData: data,
-            options: [],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        )
-        if isStale {
-            _ = try? linkFolder(url)
+        if let fallback = activeSessionFolderURL {
+            return fallback
         }
-        return url
+        throw CocoaError(.fileNoSuchFile)
     }
 
-    /// Writes `DuoGramBackup.json` atomically into the linked iCloud Drive folder.
+    /// Writes `DuoGramBackup.json` atomically into the linked iCloud Drive folder off the main thread.
     func writeBackup(_ payload: DuoGramBackupPayload) throws -> Date {
         let folderURL = try resolveLinkedFolder()
         let accessed = folderURL.startAccessingSecurityScopedResource()
@@ -148,7 +173,11 @@ final class ICloudFolderBackupManager {
         var writeError: Error?
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
-        coordinator.coordinate(writingItemAt: targetURL, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
+        coordinator.coordinate(
+            writingItemAt: targetURL,
+            options: .forReplacing,
+            error: &coordinatorError
+        ) { coordinatedURL in
             do {
                 try data.write(to: coordinatedURL, options: .atomic)
             } catch {
@@ -165,7 +194,8 @@ final class ICloudFolderBackupManager {
         return now
     }
 
-    /// Reads and decodes `DuoGramBackup.json` from the linked iCloud Drive folder if present.
+    /// Reads and decodes `DuoGramBackup.json` from the linked iCloud Drive folder.
+    /// Automatically triggers download if the file is evicted in iCloud Drive.
     func readBackup() throws -> DuoGramBackupPayload? {
         let folderURL = try resolveLinkedFolder()
         let accessed = folderURL.startAccessingSecurityScopedResource()
@@ -174,16 +204,20 @@ final class ICloudFolderBackupManager {
         }
 
         let targetURL = folderURL.appendingPathComponent(backupFileName)
-        guard FileManager.default.fileExists(atPath: targetURL.path) else {
-            return nil
-        }
+
+        // Trigger iCloud download if the file exists only as an evicted `.icloud` placeholder.
+        try? FileManager.default.startDownloadingUbiquitousItem(at: targetURL)
 
         var coordinatorError: NSError?
         var readResult: DuoGramBackupPayload?
         var readError: Error?
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
-        coordinator.coordinate(readingItemAt: targetURL, options: [], error: &coordinatorError) { coordinatedURL in
+        coordinator.coordinate(
+            readingItemAt: targetURL,
+            options: [],
+            error: &coordinatorError
+        ) { coordinatedURL in
             do {
                 let data = try Data(contentsOf: coordinatedURL)
                 let decoder = JSONDecoder()
@@ -195,6 +229,15 @@ final class ICloudFolderBackupManager {
         }
 
         if let err = coordinatorError ?? readError {
+            let nsErr = err as NSError
+            // Treat "file does not exist yet" as nil rather than a hard failure.
+            if nsErr.domain == NSCocoaErrorDomain &&
+                (nsErr.code == NSFileReadNoSuchFileError || nsErr.code == NSFileNoSuchFileError) {
+                return nil
+            }
+            if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+                return nil
+            }
             throw err
         }
         return readResult
