@@ -517,8 +517,7 @@ struct SourcesManagerView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(lastDate.formatted(
-                                date: .abbreviated, time: .shortened))
+                            Text(lastDate.formatted(date: .abbreviated, time: .shortened))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -885,3 +884,5 @@ struct EmptyFeedPlaceholder: View {
         }
     }
 }
+
+// Rebuild trigger 2026-12-27T14:10Z (prior run was cancelled before compiling)
