@@ -37,6 +37,15 @@ jobs:
           img.save("DuoGram/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png")
           print("icon written")
           '
+      - name: Assemble single-file source
+        run: |
+          cd DuoGram
+          rm -f DuoGramScraperApp.swift
+          for f in DuoGramSource-1.swift DuoGramSource-2.swift DuoGramSource-3.swift DuoGramSource-4.swift DuoGramSource-5.swift DuoGramSource-6.swift; do
+            cat "$f" >> DuoGramScraperApp.swift
+            echo >> DuoGramScraperApp.swift
+          done
+          rm -f DuoGramSource-*.swift
       - name: Generate Xcode project
         run: |
           brew install xcodegen
